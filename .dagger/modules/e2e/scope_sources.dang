@@ -1,6 +1,6 @@
 """
-Generate a scope from only the files scopeSources lists and the client
-modules, and compare with generating it from the whole workspace.
+Generate a scope, which reads only the files scopeSources lists, and compare
+with generating it from the whole workspace.
 """
 type ScopeSourcesChecks {
   let fixtures: String! = ".dagger/modules/e2e/fixtures"
@@ -85,10 +85,27 @@ type ScopeSourcesChecks {
     dangEntrypoint: Boolean!,
   ): Void {
     let full = whole(ws)
-    let narrow = listed(full, scope, isModule, clients, dangEntrypoint)
-    let want = patch(full, scope, isModule, name, clients, dangEntrypoint)
+    let sdk = goSdk(dangEntrypoint: dangEntrypoint)
+    let sources = sdk.scopeSources(
+      ws: full,
+      moduleScopes: if (isModule) { [scope] } else { [] :: [String!]! },
+      clientScopes: if (isModule) { [] :: [String!]! } else { [scope] },
+    )
+    assert("scopeSources could not say what generating " + scope + " reads") { sources != null }
+    assert("scopeSources listed the whole workspace") { !(sources ?? directory).exists("go-sdk.dang") }
+    let modules = clients.map { client => full.moduleSource("/" + client) }
+    let want = sdk
+      .generateFromSources(sources: full.directory("/"), scope: scope, isModule: isModule, name: name, clients: modules)
+      .asPatch
+      .contents
     assert("generating " + scope + " wrote nothing to compare") { want != "" }
-    let got = patch(narrow, scope, isModule, name, clients, dangEntrypoint)
+    # generateScope generates from the files that scopeSources lists.
+    let got = sdk
+      .generateScope(ws: full.withWorkdir(scope), isModule: isModule, name: name, clients: modules)
+      .directory("/")
+      .changes(from: full.directory("/"))
+      .asPatch
+      .contents
     assert("generating " + scope + " from the listed files differs: " + got) { got == want }
     null
   }
@@ -99,51 +116,5 @@ type ScopeSourcesChecks {
   """
   let whole(ws: Workspace!): Workspace! {
     ws.directory("/", exclude: ["**/.git"]).asWorkspace
-  }
-
-  """
-  A workspace with the files of full that scopeSources lists for a scope, and
-  the sources of its client modules, which the engine adds.
-  """
-  let listed(
-    full: Workspace!,
-    scope: String!,
-    isModule: Boolean!,
-    clients: [String!]!,
-    dangEntrypoint: Boolean!,
-  ): Workspace! {
-    let sources = goSdk(dangEntrypoint: dangEntrypoint).scopeSources(
-      ws: full,
-      moduleScopes: if (isModule) { [scope] } else { [] :: [String!]! },
-      clientScopes: if (isModule) { [] :: [String!]! } else { [scope] },
-    )
-    assert("scopeSources could not say what generating " + scope + " reads") { sources != null }
-    let files = sources ?? directory
-    assert("scopeSources listed the whole workspace") { !files.exists("go-sdk.dang") }
-    clients.reduce(files) { found, client =>
-      found.withDirectory(".", full.moduleSource("/" + client).contextDirectory)
-    }.asWorkspace
-  }
-
-  """The changes that generating a scope makes, as a patch."""
-  let patch(
-    ws: Workspace!,
-    scope: String!,
-    isModule: Boolean!,
-    name: String!,
-    clients: [String!]!,
-    dangEntrypoint: Boolean!,
-  ): String! {
-    goSdk(dangEntrypoint: dangEntrypoint)
-      .generateScope(
-        ws: ws.withWorkdir(scope),
-        isModule: isModule,
-        name: name,
-        clients: clients.map { client => ws.moduleSource("/" + client) },
-      )
-      .directory("/")
-      .changes(from: ws.directory("/"))
-      .asPatch
-      .contents
   }
 }
