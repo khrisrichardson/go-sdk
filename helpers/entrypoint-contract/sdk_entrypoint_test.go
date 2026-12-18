@@ -117,14 +117,13 @@ type Workspace {
   contents: String!
   pub file(path: String!): File! { File(contents: contents) }
 }
-type ModuleSource { moduleOriginalName: String! }
 type Sdk {
 %s
   let exists(ws: Workspace!, path: String!): Boolean! { ws.present }
 %s
 %s
   pub selected(ws: Workspace!): Boolean! {
-    if (%t) { unifiedClient(ws, ModuleSource(moduleOriginalName: "dep"), %t, %t) }
+    if (%t) { unifiedClient(ws, "dep", %t, %t) }
     else { usesUnifiedModule(ws, %t) }
   }
 }
