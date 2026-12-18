@@ -95,7 +95,15 @@ type ScopeSourcesChecks {
     assert("scopeSources listed the whole workspace") { !(sources ?? directory).exists("go-sdk.dang") }
     let modules = clients.map { client => full.moduleSource("/" + client) }
     let want = sdk
-      .generateFromSources(sources: full.directory("/"), scope: scope, isModule: isModule, name: name, clients: modules)
+      .generateFromSources(
+        sources: full.directory("/"),
+        scope: scope,
+        isModule: isModule,
+        name: name,
+        clients: modules.map { module => sdk.clientDescription(module) },
+        schemas: modules.map { module => module.clientSchemaIntrospectionJSON },
+        modules: modules,
+      )
       .asPatch
       .contents
     assert("generating " + scope + " wrote nothing to compare") { want != "" }
