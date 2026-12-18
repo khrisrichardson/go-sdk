@@ -324,51 +324,97 @@ type GoSdk {
   ): Workspace! {
     let scope = normalizePath(ws.cwd)
     let none = [] :: [String!]!
-    let sources = listedSources(ws, if (isModule) { [scope] } else { none }, if (isModule) { none } else { [scope] })
+    let sources = listedSources(ws, if (isModule) { [scope] } else { none }, if (isModule) { none } else { [scope] }).withNewDirectory(scope)
     # A Git client's metadata names the commit of the workspace, which the
     # files alone do not carry.
     let gitClients = clients.filter { client => client.kind == GIT_SOURCE }
     let workspace = if (gitClients.isEmpty) { "" } else { workspaceJSON(ws) }
+    # Only the manifest of a module on the Go runtime names its clients as
+    # module sources.
+    let listed = sources.asWorkspace.withWorkdir(scope)
+    let goRuntime = isModule and !usesEntrypoint(listed, exists(listed, "dagger-module.toml") or exists(listed, "dagger.json"))
     # A call through the engine is cached by its arguments; a call in place
-    # is not.
+    # is not. A module source is an argument by an ID that changes from one
+    # session to the next, so the clients are passed as what generation
+    # reads of them.
     let me = self
     ws.withChanges(me.generateFromSources(
-      sources: sources.withNewDirectory(scope),
+      sources: sources,
       scope: scope,
       isModule: isModule,
       name: name,
-      clients: clients,
+      clients: clients.map { client => clientDescription(client) },
+      schemas: clients.map { client => client.clientSchemaIntrospectionJson },
+      modules: if (goRuntime) { clients } else { [] :: [ModuleSource!]! },
       workspace: workspace,
     ))
   }
 
   """
+  What generateFromSources reads of a client but its schema, as a JSON
+  object: its name, the engine version it was written for, its ref, where it
+  is, and for a Git module its repository.
+  """
+  clientDescription(client: ModuleSource!): String! {
+    let git = if (client.kind == GIT_SOURCE) {
+      "{\"cloneRef\":" + JSON.encode(client.cloneRef) + ",\"htmlRepoURL\":" + JSON.encode(client.htmlRepoUrl) + "}"
+    } else { "" }
+    JSON.encode({{
+      name: client.moduleOriginalName,
+      engineVersion: client.engineVersion,
+      ref: client.asString,
+      module: boundModuleJSON(JSON.encode(client.kind), client.sourceRootSubpath, client.asString, client.pin),
+      git: git,
+    }})
+  }
+
+  """
   Generate one SDK scope from sources, the files that scopeSources lists for
   it at their paths in the workspace, and return the changes at those paths.
+  clients holds what clientDescription says of each client, and schemas each
+  client's introspection schema, in the same order. modules holds the clients
+  themselves, which only a module on the Go runtime reads, for its manifest.
   workspace is the JSON object of the workspace's address and commit that a
   Git client's metadata records, or empty without Git clients.
 
   generateScope calls this through the engine: a call that takes a Workspace
-  reads it again each time, and one that takes the files it read is reused
-  while they are unchanged.
+  or a module source is never reused, and one that takes the files and the
+  schemas it read is reused while they are unchanged.
   """
   generateFromSources(
     sources: Directory!,
     scope: String!,
     isModule: Boolean!,
     name: String!,
-    clients: [ModuleSource!]!,
+    clients: [String!]! = [],
+    schemas: [File!]! = [],
+    modules: [ModuleSource!]! = [],
     workspace: String! = "",
   ): Changeset! {
+    if (schemas.length != clients.length) {
+      raise "generateFromSources needs a schema for each client: " + JSON.encode(clients.length) + " clients, " + JSON.encode(schemas.length) + " schemas"
+    }
+    let described = clients.reduce([] :: [{{name: String!, engineVersion: String!, ref: String!, module: String!, git: String!, schema: File!}}!]!) { found, description =>
+      let fields = JSON.decode(description) :: Map[String!]!
+      found + [{{
+        name: fields["name"]!,
+        engineVersion: fields["engineVersion"]!,
+        ref: fields["ref"]!,
+        module: fields["module"]!,
+        git: fields["git"]!,
+        schema: schemas[found.length]!,
+      }}]
+    }
     let ws = sources.asWorkspace.withWorkdir(scope)
-    generatedScope(ws, isModule, name, clients, workspace).withWorkdir(".").changes(from: ws)
+    generatedScope(ws, isModule, name, described, modules, workspace).withWorkdir(".").changes(from: ws)
   }
 
   let generatedScope(
     ws: Workspace!,
     isModule: Boolean!,
     name: String!,
-    clients: [ModuleSource!]!,
+    clients: [{{name: String!, engineVersion: String!, ref: String!, module: String!, git: String!, schema: File!}}!]!,
+    modules: [ModuleSource!]!,
     workspace: String!,
   ): Workspace! {
     let hadManifest = exists(ws, "dagger-module.toml") or exists(ws, "dagger.json")
@@ -423,7 +469,10 @@ type GoSdk {
         generateStandaloneClients(initialized, clients, false, "", true, normalizePath(initialized.cwd), workspace)
       }
     } else if (isModule) {
-      let configured = generatedManifest(initialized, name, clients, hadManifest)
+      if (modules.length != clients.length) {
+        raise "module " + JSON.encode(name) + " is on the Go runtime, whose manifest names its clients as module sources, and generateFromSources was given " + JSON.encode(modules.length) + " of its " + JSON.encode(clients.length) + " clients as modules"
+      }
+      let configured = generatedManifest(initialized, name, modules, hadManifest)
       let generated = mergeGenerated(configured, generatedModuleCode(configured))
       # generatedModuleCode excludes manifests, so the configured ones survive
       # the merge. Rewriting them here would repeat the same workspace edit.
@@ -689,7 +738,7 @@ type GoSdk {
   """
   let generateStandaloneClients(
     ws: Workspace!,
-    clients: [ModuleSource!]!,
+    clients: [{{name: String!, engineVersion: String!, ref: String!, module: String!, git: String!, schema: File!}}!]!,
     moduleUnified: Boolean!,
     target: String!,
     keepStyle: Boolean!,
@@ -706,7 +755,7 @@ type GoSdk {
       # A Go scope has one library: the targeted release when the setting or
       # a unified client asks for it. Embedded clients alone keep following
       # the running engine.
-      let unifiedScope = clients.filter { client => unifiedClient(scoped, client, moduleUnified, keepStyle) }.length > 0
+      let unifiedScope = clients.filter { client => unifiedClient(scoped, client.name, moduleUnified, keepStyle) }.length > 0
       let pinned = if (target != "") { target } else if (targetVersion != "" or unifiedScope) {
         targetRelease("scope " + JSON.encode(goScope), versions)
       } else { "" }
@@ -725,12 +774,12 @@ type GoSdk {
       # Only the completed batch needs to be merged into the workspace.
       let subject = "scope " + JSON.encode(goScope)
       let generated = clients.reduce(base) { current, client =>
-        generateStandaloneClient(current, client, unifiedClient(scoped, client, moduleUnified, keepStyle), workspace, pinned, subject, moduleDir)
+        generateStandaloneClient(current, client, unifiedClient(scoped, client.name, moduleUnified, keepStyle), workspace, pinned, subject, moduleDir)
       }
       let pruned = generated.withExec([
         "dagger-go-sdk-codegen", "prune-clients",
         "--root", "/out/internal/dagger/clients",
-        "--keep", clients.map { client => client.moduleOriginalName }.join(","),
+        "--keep", clients.map { client => client.name }.join(","),
         "--removed-list", "/removed-clients.txt",
         "--prefix", "internal/dagger/clients",
       ])
@@ -915,7 +964,7 @@ type GoSdk {
   Without dangEntrypoint, refuse a module generated with one: the Go runtime
   cannot load the importable package it uses.
   """
-  let checkEntrypointScope(ws: Workspace!, hadManifest: Boolean!, clients: [ModuleSource!]!, entrypoint: Boolean!, unified: Boolean!): Void {
+  let checkEntrypointScope(ws: Workspace!, hadManifest: Boolean!, clients: [{{name: String!, engineVersion: String!, ref: String!, module: String!, git: String!, schema: File!}}!]!, entrypoint: Boolean!, unified: Boolean!): Void {
     if (entrypoint) {
       let code = codeWorkspace(ws)
       let enclosingRoot = findClientRoot(code)
@@ -934,8 +983,8 @@ type GoSdk {
       # The dagger/go dependency is the generator's own, which it writes again
       # or drops by the daggerGo setting.
       let ownNames = if (listsDaggerGo(ws)) { [daggerGoName] } else { [] :: [String!]! }
-      let clientNames = clients.map { client => client.moduleOriginalName } + ownNames
-      let clientSources = clients.map { client => client.asString }
+      let clientNames = clients.map { client => client.name } + ownNames
+      let clientSources = clients.map { client => client.ref }
       refuseManifestSettings("dagger-module.toml", decodedManifest(ws), "runtime", clientNames, clientSources)
       let legacyJSON = if (exists(ws, "dagger.json")) {
         Dagger.json.withContents(ws.file("dagger.json").contents :: Dagger.JSON!)
@@ -1555,40 +1604,36 @@ type GoSdk {
 
   """
   The repository of a Git module and the Git workspace, which tell whether the
-  module is part of that workspace. workspace is what workspaceJSON says of it.
+  module is part of that workspace. git is what clientDescription says of the
+  module's repository, empty for a module not in Git, and workspace is what
+  workspaceJSON says of the workspace.
   """
-  let gitMetaJSON(target: ModuleSource!, workspace: String!): String! {
-    if (target.kind != GIT_SOURCE) { return "" }
-    ",\"workspace\":" + workspace +
-      ",\"git\":{\"cloneRef\":" + JSON.encode(target.cloneRef) + ",\"htmlRepoURL\":" + JSON.encode(target.htmlRepoUrl) + "}"
+  let gitMetaJSON(git: String!, workspace: String!): String! {
+    if (git == "") { return "" }
+    ",\"workspace\":" + workspace + ",\"git\":" + git
   }
 
   """Whether a client uses shared core types, from the client package that scoped already has."""
-  let unifiedClient(scoped: Workspace!, client: ModuleSource!, moduleUnified: Boolean!, keepStyle: Boolean!): Boolean! {
+  let unifiedClient(scoped: Workspace!, clientName: String!, moduleUnified: Boolean!, keepStyle: Boolean!): Boolean! {
     if (unifiedClients != null) { return unifiedClients ?? false }
     if (moduleUnified) { return true }
-    let generatedPath = "internal/dagger/clients/" + client.moduleOriginalName + "/dagger.gen.go"
+    let generatedPath = "internal/dagger/clients/" + clientName + "/dagger.gen.go"
     if (exists(scoped, generatedPath)) {
       scoped.file(generatedPath).contents.contains("dagger.ModuleGraphQLClient(")
     } else { !keepStyle }
   }
 
   """Generate one target client in the batch's Go module at /out; pinned is the library the scope pins, or empty."""
-  let generateStandaloneClient(ctr: Container!, client: ModuleSource!, unified: Boolean!, workspace: String!, pinned: String!, subject: String!, moduleDir: String!): Container! {
-    let targetName = client.moduleOriginalName
+  let generateStandaloneClient(ctr: Container!, client: {{name: String!, engineVersion: String!, ref: String!, module: String!, git: String!, schema: File!}}!, unified: Boolean!, workspace: String!, pinned: String!, subject: String!, moduleDir: String!): Container! {
+    let targetName = client.name
     let outputPath = "internal/dagger/clients/" + targetName
     let metaJSON = "{\"engineVersion\":" + JSON.encode(client.engineVersion) +
       ",\"targetVersion\":" + JSON.encode(pinned) +
       ",\"subject\":" + JSON.encode(subject) +
       ",\"moduleDir\":" + JSON.encode(moduleDir) +
-      ",\"module\":" + boundModuleJSON(
-        JSON.encode(client.kind),
-        client.sourceRootSubpath,
-        client.asString,
-        client.pin,
-      ) + gitMetaJSON(client, workspace) + "}"
+      ",\"module\":" + client.module + gitMetaJSON(client.git, workspace) + "}"
     ctr
-      .withFile("/schema.json", client.clientSchemaIntrospectionJson)
+      .withFile("/schema.json", client.schema)
       .withNewFile("/meta.json", metaJSON)
       .withExec([
         "dagger-go-sdk-codegen", "client",
