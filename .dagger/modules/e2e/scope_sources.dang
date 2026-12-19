@@ -20,6 +20,32 @@ type ScopeSourcesChecks {
     expectSame(edited, appPath, true, "include-app", [], true)
   }
 
+  """
+  A module with a Dang entrypoint that imports a package of its local replace
+  target that its entrypoint does not include yet.
+  """
+  newImportCheck(ws: Workspace!): Void @check {
+    let sdk = goSdk(dangEntrypoint: true)
+    let entrypoint = "/" + appPath + "/internal/dagger/entrypoint/main.dang"
+    let include = "\"lib/words/*.go\""
+    # The entrypoint is generated from the whole workspace, as if it had been
+    # committed, so it includes lib/greet, which the module imports.
+    let full = whole(ws)
+    let ready = full.withChanges(sdk.generateFromSources(
+      sources: full.directory("/"), scope: appPath, isModule: true, name: "include-app",
+    ))
+    assert("the entrypoint generated before the import includes lib/words") {
+      !ready.file(entrypoint).contents.contains(include)
+    }
+    let edited = ready.withNewFile("/" + appPath + "/word.go", "package include_app\n\nimport \"example.com/lib/words\"\n\nfunc (*IncludeApp) Word() string { return words.Word() }\n")
+    let generated = sdk.generateScope(
+      ws: edited.withWorkdir(appPath), isModule: true, name: "include-app", clients: [],
+    ).withWorkdir(".")
+    let contents = generated.file(entrypoint).contents
+    assert("the entrypoint generated after the import does not include lib/words: " + contents) { contents.contains(include) }
+    expectSame(edited, appPath, true, "include-app", [], true)
+  }
+
   """A module with a Dang entrypoint that reads nothing outside its directory."""
   entrypointCheck(ws: Workspace!): Void @check {
     let edited = ws
