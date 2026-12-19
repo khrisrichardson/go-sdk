@@ -127,10 +127,12 @@ type GoSdk {
   Generating a scope reads its directory and the Go modules it is in, with
   .gitignore applied, the ignored files that it looks at by name or that
   ownership records name, and the go.mod files that decide which Go module a
-  directory is in. A module also reads the files outside its directory that its
-  generated entrypoint's sources function returns, and a module with a runtime
-  what the engine loads it with. Client modules are read through their module
-  sources, which are not listed here.
+  directory is in. A module also reads the Go sources of the local replace
+  targets of its go.mod, which decide what its build reads outside its
+  directory, the files outside its directory that its generated entrypoint's
+  sources function returns, and a module with a runtime what the engine loads
+  it with. Client modules are read through their module sources, which are not
+  listed here.
 
   `dagger check` calls this to tell whether a change affects the check that
   generated files are up to date.
@@ -141,9 +143,25 @@ type GoSdk {
 
   """The files that scopeSources returns, which it always can say."""
   let listedSources(ws: Workspace!, moduleScopes: [String!]!, clientScopes: [String!]!): Directory! {
+    let listing = scopeListing(ws, moduleScopes, clientScopes)
+    listing.base.withDirectory(".", listing.reached).withDirectory(".", listing.replaced)
+  }
+
+  """
+  The files that scopeSources returns, in parts. base is what generating the
+  scopes reads but the files outside a module's directory that its build
+  reads. reached holds the files that the generated entrypoints' sources
+  functions return outside the module directories, and replaced the Go
+  sources of the local replace targets of each module's go.mod, at the
+  directories that targets names, each with the go.mod files above them.
+  metadata holds every go.mod and manifest of the workspace.
+  """
+  let scopeListing(ws: Workspace!, moduleScopes: [String!]!, clientScopes: [String!]!): {{base: Directory!, reached: Directory!, replaced: Directory!, targets: [String!]!, metadata: Directory!}}! {
     let modules = moduleScopes.map { scope => normalizePath(scope) }
     let scopes = modules + clientScopes.map { scope => normalizePath(scope) }
-    if (scopes.isEmpty) { return directory }
+    if (scopes.isEmpty) {
+      return {{ base: directory, reached: directory, replaced: directory, targets: [] :: [String!]!, metadata: directory }}
+    }
     let root = ws.withWorkdir(".")
     # Every scope is read at once: a read per scope costs several times as much.
     let metadata = root.directory(".", include: ["**/go.mod", "**/dagger-module.toml", "**/dagger.json", "**/.dagger-generated.json", "**/" + entrypointPath + "/main.dang"], exclude: ["**/.git"])
@@ -182,18 +200,121 @@ type GoSdk {
       root.directory(".", include: included, exclude: ["**/.git"], gitignore: true)
     }
 
-    # A go.mod above a directory that is read decides which Go module the
-    # directory is in, and a new one takes it out.
-    let dirs = trees + included.map { pattern => literalDir(pattern) }
-    let above = unique(dirs.reduce([] :: [String!]!) { found, dir => found + ancestors(dir) })
-    let goMods = metadata.filter(include: above.map { dir => under(dir, "go.mod") })
+    # What a module's build reads outside its directory is found by following
+    # its imports into the local replace targets of its go.mod, so all of
+    # their Go sources are listed: a package imported for the first time is
+    # not among the files that the entrypoint returns yet.
+    let targets = unique(described.reduce([] :: [String!]!) { found, module =>
+      let goMod = under(goRootOf(present, module.code), "go.mod")
+      if (present.contains(goMod)) {
+        found + replaceTargets(parentDir(goMod), metadata.file(goMod).contents)
+      } else { found }
+    })
+    # A target's go.mod is read even where .gitignore matches it, with the
+    # .gitignore files over it, so that generation refuses it by name.
+    let replaced = if (targets.isEmpty) { directory } else {
+      root.directory(".", include: targets.reduce([] :: [String!]!) { found, target =>
+        found + goSourcePatterns.map { pattern => under(target, pattern) }
+      }, exclude: ["**/.git"], gitignore: true).withDirectory(".", root.directory(".", include: unique(targets.reduce([] :: [String!]!) { found, target =>
+        found + [under(target, "go.mod")] + ancestors(target).map { dir => under(dir, ".gitignore") }
+      }), exclude: ["**/.git"]))
+    }
 
-    described.filter { module => module.runtime }.reduce(
-      sources.withDirectory(".", owned).withDirectory(".", reached).withDirectory(".", goMods),
+    let base = described.filter { module => module.runtime }.reduce(
+      sources.withDirectory(".", owned).withDirectory(".", goModsAbove(metadata, trees)),
     ) { found, module =>
       # The context directory holds the module at its path from the root.
       found.withDirectory(".", root.moduleSource(rootedPath(module.scope)).contextDirectory)
     }
+    {{
+      base: base,
+      reached: reached.withDirectory(".", goModsAbove(metadata, included.map { pattern => literalDir(pattern) })),
+      replaced: replaced.withDirectory(".", goModsAbove(metadata, targets)),
+      targets: targets,
+      metadata: metadata,
+    }}
+  }
+
+  """The files of a replace target that a scan of the module's imports reads."""
+  let goSourcePatterns: [String!]! = ["**/go.mod", "**/*.go", "**/*.s", "**/*.h", "**/*.syso"]
+
+  """
+  The go.mod files of metadata in the directories and above them. A go.mod
+  above a directory that is read decides which Go module the directory is
+  in, and a new one takes it out.
+  """
+  let goModsAbove(metadata: Directory!, dirs: [String!]!): Directory! {
+    let above = unique(dirs.reduce([] :: [String!]!) { found, dir => found + ancestors(dir) })
+    # An empty include list would read everything.
+    if (above.isEmpty) { directory } else {
+      metadata.filter(include: above.map { dir => under(dir, "go.mod") })
+    }
+  }
+
+  """
+  The directories that the local replace directives of the go.mod in dir name,
+  from the root of the workspace: replace lines, single or in a block, whose
+  new side is a path. A relative path is from dir, and an absolute one is
+  taken from the root of the workspace. A path that leaves the workspace is
+  left out.
+  """
+  let replaceTargets(dir: String!, contents: String!): [String!]! {
+    let scanned = contents.split("\n").reduce({{ block: false, targets: [] :: [String!]! }}) { at, raw =>
+      let line = (raw.split("//")[0] ?? "").trimSpace
+      if (at.block) {
+        if (line.hasPrefix(")")) {
+          {{ block: false, targets: at.targets }}
+        } else {
+          {{ block: true, targets: at.targets + replacedDir(dir, line) }}
+        }
+      } else if (line.hasPrefix("replace") == false) {
+        at
+      } else {
+        let rest = line.trimPrefix("replace")
+        let spec = rest.trimSpace
+        if (spec == "(") {
+          {{ block: true, targets: at.targets }}
+        } else if (rest == spec) {
+          # Another keyword that starts with replace.
+          at
+        } else {
+          {{ block: false, targets: at.targets + replacedDir(dir, spec) }}
+        }
+      }
+    }
+    scanned.targets
+  }
+
+  """
+  The directory that one replace directive, without the keyword, names
+  from the root of the workspace, or nothing when it names a module version
+  or a path outside the workspace.
+  """
+  let replacedDir(dir: String!, spec: String!): [String!]! {
+    let sides = spec.split("=>")
+    if (sides.length < 2) { return [] :: [String!]! }
+    let fields = (sides[1] ?? "").trimSpace.splitMatches(`\s+`)
+    # A path is the only field of the new side; a module has a version too.
+    if (fields.length != 1) { return [] :: [String!]! }
+    let field = fields[0] ?? ""
+    let target = if (field.hasPrefix("\"")) {
+      JSON.decode(field) :: String!
+    } else {
+      field.trimPrefix("`").trimSuffix("`")
+    }
+    let local = target == "." or target == ".." or target.hasPrefix("./") or target.hasPrefix("../") or target.hasPrefix("/")
+    if (local == false) { return [] :: [String!]! }
+    let from = if (target.hasPrefix("/")) { "." } else { dir }
+    let resolved = target.split("/").reduce({{ path: from, inside: true }}) { at, segment =>
+      if (at.inside == false or segment == "" or segment == ".") {
+        at
+      } else if (segment == "..") {
+        if (at.path == ".") { {{ path: ".", inside: false }} } else { {{ path: parentDir(at.path), inside: true }} }
+      } else {
+        {{ path: under(at.path, segment), inside: true }}
+      }
+    }
+    if (resolved.inside) { [resolved.path] } else { [] :: [String!]! }
   }
 
   """What the manifest of the module at scope says about what generating it reads."""
@@ -315,7 +436,11 @@ type GoSdk {
   runtime.
 
   The scope is generated from the files that scopeSources lists for it, read
-  once, so a scope whose files have not changed reuses its last result.
+  once, so a scope whose files have not changed reuses its last result. A
+  module with a generated entrypoint whose go.mod replaces modules with local
+  directories is generated from the files of those directories that its build
+  reads now, found from all of their Go sources, so a change elsewhere in them
+  leaves its result reused.
   """
   generateScope(
     ws: Workspace!,
@@ -325,15 +450,22 @@ type GoSdk {
   ): Workspace! {
     let scope = normalizePath(ws.cwd)
     let none = [] :: [String!]!
-    let sources = listedSources(ws, if (isModule) { [scope] } else { none }, if (isModule) { none } else { [scope] }).withNewDirectory(scope)
+    let listing = scopeListing(ws, if (isModule) { [scope] } else { none }, if (isModule) { none } else { [scope] })
+    let all = listing.base.withDirectory(".", listing.reached).withDirectory(".", listing.replaced).withNewDirectory(scope)
     # A Git client's metadata names the commit of the workspace, which the
     # files alone do not carry.
     let gitClients = clients.filter { client => client.kind == GIT_SOURCE }
     let workspace = if (gitClients.isEmpty) { "" } else { workspaceJSON(ws) }
     # Only the manifest of a module on the Go runtime names its clients as
     # module sources.
-    let listed = sources.asWorkspace.withWorkdir(scope)
+    let listed = all.asWorkspace.withWorkdir(scope)
     let goRuntime = isModule and !usesEntrypoint(listed, exists(listed, "dagger-module.toml") or exists(listed, "dagger.json"))
+    # Only a generated entrypoint's build reads files outside the module
+    # through its go.mod; a runner the SDK did not generate is refused.
+    let entrypoint = isModule and !goRuntime and (remoteEntrypoint(listed) != "" or !hasCustomRunner(listed))
+    let sources = if (entrypoint and !listing.targets.isEmpty) {
+      listing.base.withDirectory(".", buildReads(ws, listed, listing.metadata)).withNewDirectory(scope)
+    } else { all }
     # A call through the engine is cached by its arguments; a call in place
     # is not. A module source is an argument by an ID that changes from one
     # session to the next, so the clients are passed as what generation
@@ -349,6 +481,32 @@ type GoSdk {
       modules: if (goRuntime) { clients } else { [] :: [ModuleSource!]! },
       workspace: workspace,
     ))
+  }
+
+  """
+  The files outside the directory of the module that ws holds that its build
+  reads, at their paths in the workspace, with the go.mod files above them.
+  The include list is found from listed, which holds all of the Go sources of
+  the module's local replace targets, and the files are read from ws; this is
+  the list that generating the module writes into its entrypoint.
+  """
+  let buildReads(ws: Workspace!, listed: Workspace!, metadata: Directory!): Directory! {
+    let scopePath = normalizePath(listed.cwd)
+    let codePath = normalizePath(scopePath + "/" + codeSubpath(listed))
+    let goRoot = findClientRoot(listed.withWorkdir(codePath)) ?? codePath
+    let moduleRoot = moduleSubpath(goRoot, codePath)
+    let prefix = if (moduleRoot == ".") { "" } else { moduleRoot + "/" }
+    let moduleSource = generationInputs(listed.withWorkdir(goRoot), [prefix + ".dagger-generated.json", prefix + "internal/dagger/clients/*/.dagger-generated.json"])
+    # The scan parses Go files and runs no Go command, so any Go image will do.
+    let includes = moduleIncludes(listed, moduleCodegenBuilder(versions.goImage), moduleSource, goRoot, moduleRoot, codePath)
+    let patterns = lines(includes.file("include")).map { line => stringField(decoded(line), "pattern") }
+    # An empty include list would read everything.
+    if (patterns.isEmpty) { return directory }
+    let anchor = normalizePath(includes.file("anchor").contents)
+    let read = ws.withWorkdir(".").directory(rootedPath(anchor), include: patterns, exclude: [includes.file("module").contents, "**/.git"], gitignore: true)
+    directory
+      .withDirectory(anchor, read)
+      .withDirectory(".", goModsAbove(metadata, patterns.map { pattern => literalDir(under(anchor, pattern)) }))
   }
 
   """
